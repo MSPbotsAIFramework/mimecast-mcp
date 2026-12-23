@@ -14,8 +14,11 @@
 """Async client for the Mimecast API 2.0 (OAuth 2.0 client credentials, JSON POST endpoints)."""
 
 import asyncio
+import base64
 import hashlib
+import json as _json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -93,14 +96,28 @@ def classify_status(status_code: int) -> tuple[str, bool]:
 
 
 class MimecastError(Exception):
-    def __init__(self, status_code: int, message: str):
+    """``write`` marks a failed change: never retryable (429 apart). ``refused`` is True when Mimecast is known to have changed nothing."""
+
+    def __init__(self, status_code: int, message: str, *, write: bool = False, refused: bool | None = None):
         self.status_code = status_code
         self.message = message
+        self.write = write
+        self.refused = refused
         super().__init__(f"Mimecast API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
         code, retryable = classify_status(self.status_code)
+        if self.write:
+            if self.status_code == 429:
+                return error_envelope("rate_limited", self.message, True)
+            if not self.refused:
+                return error_envelope("upstream_error", self.message, False)
+            retryable = False
         return error_envelope(code, self.message, retryable)
+
+    @property
+    def retryable(self) -> bool:
+        return self.status_code == 429 if self.write else classify_status(self.status_code)[1]
 
 
 @dataclass(frozen=True)
@@ -197,6 +214,17 @@ class MimecastClient:
         if pagination:
             body["meta"] = {"pagination": pagination}
 
+        if not read:
+            # A change goes through request(): sent once, no redirects, unclear outcomes reported as unknown.
+            payload = await self.request("POST", path, json_body=body, strict_write=True, empty_200_unknown=True)
+            if payload is None:
+                raise _unknown(200, _safe_path(path), "the answer was empty")
+            if not isinstance(payload, dict):
+                payload = {"data": payload}
+            rows = payload.get("data")
+            rows = rows if isinstance(rows, list) else ([] if rows is None else [rows])
+            return Page(rows, ((payload.get("meta") or {}).get("pagination") or {}).get("next") or None)
+
         url = f"{self.base_url}{path}"
         started = time.monotonic()
         attempt = 0
@@ -252,6 +280,150 @@ class MimecastClient:
                 raise _failure_error(failures, path)
             pagination_meta = (payload.get("meta") or {}).get("pagination") or {}
             return Page(rows, pagination_meta.get("next") or None)
+
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        json: Any = None,
+        form_body: dict[str, Any] | None = None,
+        multipart_body: dict[str, Any] | None = None,
+        content: Any = None,
+        content_type: str | None = None,
+        headers: dict[str, str] | None = None,
+        strict_write: bool = False,
+        empty_200_unknown: bool = False,
+        side_effect: bool = False,
+        read_only: bool = False,
+        log_path: str | None = None,
+        **_unused: Any,
+    ) -> Any:
+        """Generic call for the generated tools. Returns parsed JSON (None for an empty answer).
+
+        A change (non-GET and not ``read_only``, or ``strict_write`` / ``side_effect``) is sent once, redirects
+        are not followed, and only a 429 is retried. Anything but a clear answer raises a
+        MimecastError(write=True) saying the change may already have been carried out. Reads retry like call().
+        ``log_path`` is the path shown in logs and errors; by default id-like segments are masked as ***.
+        """
+        method = method.upper()
+        write = strict_write or side_effect or (method not in ("GET", "HEAD") and not read_only)
+        shown = log_path or _safe_path(path)
+        url = f"{self.base_url}{path}"
+        query = {k: v for k, v in (params or {}).items() if v is not None}
+        hdrs = {"Accept": "application/json", "User-Agent": "MSPbotsMimecastMCP/1.0", **(headers or {})}
+        kwargs = _request_body(json_body if json_body is not None else json, form_body, multipart_body, content, content_type, hdrs, write)
+
+        started = time.monotonic()
+        attempt = 0
+        refreshed = False
+        while True:
+            t0 = time.monotonic()
+            resp: httpx.Response | None = None
+            exc: httpx.HTTPError | None = None
+            hdrs["Authorization"] = f"Bearer {await self.token()}"
+            try:
+                resp = await self._http_client().request(method, url, params=query or None, headers=hdrs, follow_redirects=False, **kwargs)
+                status = resp.status_code
+            except httpx.RequestError as e:  # includes timeouts
+                status, exc = 0, e
+            logger.info("mimecast_api method=%s path=%s status=%s ms=%d attempt=%d", method, shown, status, (time.monotonic() - t0) * 1000, attempt)
+
+            if status == 401 and not refreshed:
+                refreshed = True
+                await self.token(force=True)
+                continue
+            if (status == 429 or (not write and (status == 0 or status >= 500))) and attempt < _MAX_RETRIES:
+                delay = _retry_delay(resp, attempt)
+                if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
+                    attempt += 1
+                    await asyncio.sleep(delay)
+                    continue
+            break
+
+        if exc is not None:
+            if write:
+                if isinstance(exc, _NOT_SENT):
+                    raise MimecastError(0, f"Could not connect to Mimecast ({shown}). The request was not sent.", write=True, refused=True) from None
+                raise _unknown(0, shown) from None
+            kind = "Timed out" if isinstance(exc, httpx.TimeoutException) else f"Network error ({type(exc).__name__})"
+            raise MimecastError(0, f"{kind} calling Mimecast ({shown})") from None
+        assert resp is not None
+        if status == 429:
+            raise MimecastError(429, _RATE_LIMITED if write else _error_message(resp, shown), write=write, refused=True if write else None)
+        if write and (status >= 500 or status == 408 or status < 200 or 300 <= status < 400):
+            raise _unknown(status, shown)
+        if status >= 400:
+            raise MimecastError(status, _error_message(resp, shown), write=write, refused=True if write else None)
+        if 300 <= status < 400:  # reads: redirects are not followed and are no answer
+            raise MimecastError(502, f"Mimecast answered with a redirect (HTTP {status}) for {shown}")
+        if not resp.content.strip():
+            if write and status == 204:
+                return {"no_content": True}
+            if write and empty_200_unknown:
+                raise _unknown(status, shown, "empty answer")
+            return None
+        try:
+            payload = resp.json()
+        except ValueError:
+            if write:
+                raise _unknown(status, shown, "the answer was not JSON") from None
+            return {"raw_response": resp.text[:2000]}
+        if isinstance(payload, dict) and payload.get("fail") and not payload.get("data"):
+            err = _failure_error(payload["fail"], shown)
+            raise MimecastError(err.status_code, err.message, write=write, refused=True if write else None)
+        return payload
+
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_UNKNOWN_TAIL = "The change may already have been carried out, check first in Mimecast; do not run it again before that."
+_RATE_LIMITED = "Not carried out: Mimecast is rate limiting (HTTP 429). Nothing was changed. Wait a moment, then send it again."
+_SAFE_SEGMENT = re.compile(r"^[A-Za-z][A-Za-z_-]{0,31}$|^v\d+$|^2\.0$")
+
+
+def _safe_path(path: str) -> str:
+    """Path for logs and errors: plain word segments stay, ids and tokens become ***."""
+    return "/".join(seg if not seg or _SAFE_SEGMENT.match(seg) else "***" for seg in path.split("?", 1)[0].split("/"))
+
+
+def _unknown(status: int, shown: str, detail: str = "") -> MimecastError:
+    what = f"Mimecast answered HTTP {status}" if status else "Mimecast did not answer"
+    if detail:
+        what += f" ({detail})"
+    return MimecastError(status, f"Result unknown: {what} for {shown}. {_UNKNOWN_TAIL}", write=True, refused=False)
+
+
+def _file_bytes(key: str, val: dict[str, Any], write: bool) -> bytes:
+    if "content_base64" in val:
+        try:
+            return base64.b64decode("".join(str(val["content_base64"]).split()), validate=True)
+        except ValueError:
+            raise MimecastError(400, f"{key}: content_base64 is not valid base64. Nothing was sent.", write=write, refused=True) from None
+    return str(val.get("content", "")).encode()
+
+
+def _request_body(json_body: Any, form_body: Any, multipart_body: Any, content: Any, content_type: str | None, hdrs: dict[str, str], write: bool) -> dict[str, Any]:
+    if json_body is not None:
+        return {"json": json_body}
+    if form_body is not None:
+        return {"data": {k: v if isinstance(v, str) else _json.dumps(v) for k, v in form_body.items()}}
+    if multipart_body is not None:
+        files: dict[str, Any] = {}
+        for key, val in multipart_body.items():
+            if isinstance(val, dict) and "filename" in val and ("content" in val or "content_base64" in val):
+                files[key] = (val["filename"], _file_bytes(key, val, write), val.get("content_type") or "application/octet-stream")
+            else:
+                files[key] = (None, val if isinstance(val, str) else _json.dumps(val))
+        return {"files": files}
+    if content is not None:
+        if content_type:
+            hdrs["Content-Type"] = content_type
+        if isinstance(content, dict) and ("content_base64" in content or "content" in content):
+            return {"content": _file_bytes("body", content, write)}
+        return {"content": content if isinstance(content, (bytes, str)) else _json.dumps(content)}
+    return {}
 
 
 def _failure_error(failures: list[Any], path: str) -> MimecastError:

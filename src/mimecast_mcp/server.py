@@ -127,8 +127,12 @@ class GatewayCredentialsMiddleware:
             request_id_var.reset(rid_token)
 
 
-def create_mcp_server(settings: Settings | None = None) -> FastMCP:
-    """Build the FastMCP server and register every tool."""
+def create_mcp_server(settings: Settings | None = None, check_grant=None) -> FastMCP:
+    """Build the FastMCP server and register every tool.
+
+    check_grant (explicit.opened in production) switches on the spec-generated tools, which are listed and run only
+    for requests carrying the explicit-grant header.
+    """
     mcp = EnvelopeFastMCP(
         name="mimecast-mcp",
         instructions=INSTRUCTIONS,
@@ -144,5 +148,10 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
 
     for module in (navigation, messages, threats, queue, policies):
         module.register(mcp, client_factory)
+
+    from .tools import generated, generated_shape
+
+    existing = {t.name for t in mcp._tool_manager.list_tools()}
+    generated.register(mcp, client_factory, check_grant=check_grant, existing=existing, shape=generated_shape.shape)
 
     return mcp
